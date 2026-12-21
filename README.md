@@ -91,6 +91,20 @@ lifecycle:
 The example manifest also contains the ServiceAccount, Role, RoleBinding, and ConfigMap
 needed to let the sidecar read and clear RoleInstance labels.
 
+### Inject the sidecar with a runtime profile
+
+[mooncake-profile-injection.yaml](examples/mooncake-profile-injection.yaml) creates a
+cluster-scoped `ClusterEngineRuntimeProfile` and a separate `mooncake-demo` RBG in
+the existing `mooncake-poc` namespace. Only the Store role references the profile
+through `engineRuntimes`. The profile supplies the sidecar and events volume.
+The Store role sets `MOONCAKE_MASTER_ADMIN_URL` through `targetContainers[].extraPatches`
+so each RBG can point to its own Master.
+
+This example demonstrates injection only. **Updates and scale-down do not wait
+for draining.** To enable draining on a controller that supports Role lifecycle
+hooks, add the `lifecycle` block above to the Store role alongside `engineRuntimes`.
+Both examples share the same ServiceAccount, RBAC resources and events ConfigMap.
+
 ### Environment variables
 
 | Variable | Default | Meaning |
