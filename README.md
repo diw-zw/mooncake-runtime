@@ -57,53 +57,25 @@ Or build the sidecar image:
 docker build -t ghcr.io/diw-zw/mooncake-runtime:latest .
 ```
 
-## Configuration
+## End-to-end lifecycle test
 
-`events.yaml` binds signals to callbacks (see [examples/events.yaml](examples/events.yaml)):
+[mooncake-service-lifecycle.yaml](examples/mooncake-service-lifecycle.yaml) contains
+the entire test, including a client and the commands to run. Use a fresh
+`mooncake-e2e` namespace and an RBG controller and CRDs that support both
+[RoleInstance lifecycle hooks](https://github.com/sgl-project/rbg/pull/633)
+and `ClusterEngineRuntimeProfile` injection with `extraPatches`.
+The cluster must be able to pull the runtime image specified in the profile.
 
-```yaml
-event_callbacks:
-  start:
-    - master_wait_ready
-  hook:
-    - signal: "mooncake.runtime/segment=verify"
-      callback: segment_verify_ready
-    - signal: "mooncake.runtime/store=drain"
-      callback: store_drain
-```
+Only the Store role references the profile. The profile injects the runtime and
+mounts the events ConfigMap. The role supplies the Master admin URL and declares
+the signals for `preUpdate`, `preDelete` and `postReady`. Check the effective hooks
+and pre-delete finalizer on all three RoleInstances before starting the test.
+An API server can accept unknown role fields even if the controller ignores them.
 
-The matching RBG Role configuration declares when signals are written
-(see [examples/mooncake-service-lifecycle.yaml](examples/mooncake-service-lifecycle.yaml)):
-
-```yaml
-lifecycle:
-  preUpdate:
-    signalLabels:
-      mooncake.runtime/store: drain
-  preDelete:
-    signalLabels:
-      mooncake.runtime/store: drain
-  postReady:
-    signalLabels:
-      mooncake.runtime/segment: verify
-```
-
-The example manifest also contains the ServiceAccount, Role, RoleBinding, and ConfigMap
-needed to let the sidecar read and clear RoleInstance labels.
-
-### Inject the sidecar with a runtime profile
-
-[mooncake-profile-injection.yaml](examples/mooncake-profile-injection.yaml) creates a
-cluster-scoped `ClusterEngineRuntimeProfile` and a separate `mooncake-demo` RBG in
-the existing `mooncake-poc` namespace. Only the Store role references the profile
-through `engineRuntimes`. The profile supplies the sidecar and events volume.
-The Store role sets `MOONCAKE_MASTER_ADMIN_URL` through `targetContainers[].extraPatches`
-so each RBG can point to its own Master.
-
-This example demonstrates injection only. **Updates and scale-down do not wait
-for draining.** To enable draining on a controller that supports Role lifecycle
-hooks, add the `lifecycle` block above to the Store role alongside `engineRuntimes`.
-Both examples share the same ServiceAccount, RBAC resources and events ConfigMap.
+Follow the commands at the top of the manifest. They write 60 keys, trigger a
+rolling Pod replacement, verify the values, write another batch, then scale
+from three Stores to two and verify both batches. Watch the hook transitions
+as well as the data checks. Applying the manifest only sets up the test.
 
 ### Environment variables
 
@@ -112,7 +84,7 @@ Both examples share the same ServiceAccount, RBAC resources and events ConfigMap
 | `MOONCAKE_MASTER_ADMIN_URL` | required | Master admin API base URL, e.g. `http://s-mooncake-service-mooncake-master:9003` |
 | `MOONCAKE_STORE_ADDRESS` | `POD_IP` | Address used to find this store's `segment_name` entries |
 | `MOONCAKE_EVENTS_CONFIG` | `/etc/mooncake/events.yaml` | events.yaml path (also `--events-config`) |
-| `LIFECYCLE_RI_NAME` | required with hooks | RoleInstance name; in the Stateful example it equals the Pod name |
+| `LIFECYCLE_RI_NAME` | required with hooks | RoleInstance name from the Pod's `rbg.workloads.x-k8s.io/role-instance-name` label |
 | `LIFECYCLE_RI_NAMESPACE` | service-account namespace | RoleInstance namespace |
 | `LIFECYCLE_API_TIMEOUT` | `10` | Per-request timeout for the Kubernetes API |
 | `MOONCAKE_DRAIN_TIMEOUT` | `600` | Wall-clock budget for one drain job, in seconds |

@@ -1,14 +1,80 @@
+# Mooncake Store lifecycle test. Requires the RBG v1alpha2 CRDs and controller
+# with KEP-527 RoleInstance hooks and KEP-531 runtime profile injection.
+# Use a fresh test namespace. A successful apply alone does not prove hook support.
+#
+# 1. Deploy and check the hooks before changing the workload.
+# kubectl apply -f mooncake-service-lifecycle.yaml
+# kubectl -n mooncake-e2e wait --for=condition=Ready rbg/mooncake-service pod/mooncake-client --timeout=10m
+# kubectl -n mooncake-e2e get roleinstances -l rbg.workloads.x-k8s.io/role-name=mooncake-store -o custom-columns='NAME:.metadata.name,UPDATE:.spec.lifecycle.preUpdate.signalLabels,DELETE:.spec.lifecycle.preDelete.signalLabels,READY:.spec.lifecycle.postReady.signalLabels,FINALIZERS:.metadata.finalizers'
+# Stop if any Store lacks its three hooks or the role-instance-pre-delete finalizer.
+# In another terminal, watch for PreUpdate and PreDelete followed by signal removal.
+# kubectl -n mooncake-e2e get roleinstances -w -L rbg.workloads.x-k8s.io/role-instance-hook-state,mooncake.runtime/store,mooncake.runtime/segment
+# Before each patch, follow the current Store logs in a separate terminal.
+# kubectl -n mooncake-e2e logs -f -l rbg.workloads.x-k8s.io/role-name=mooncake-store -c mooncake-runtime --prefix --tail=20
+# Confirm "drain completed" before the old Store exits. Reattach after replacement.
+#
+# 2. Write test data and roll all Stores one at a time using a Pod template change.
+# kubectl -n mooncake-e2e exec mooncake-client -- python3 /test/kv.py put rollout 3
+# kubectl -n mooncake-e2e patch rbg mooncake-service --type=json -p='[{"op":"test","path":"/spec/roles/1/name","value":"mooncake-store"},{"op":"add","path":"/spec/roles/1/standalonePattern/template/spec/containers/0/env/-","value":{"name":"E2E_REVISION","value":"2"}}]'
+# Wait for three new Ready Pods with E2E_REVISION=2 and no pending signals.
+# kubectl -n mooncake-e2e get pods -l rbg.workloads.x-k8s.io/role-name=mooncake-store -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,READY:.status.containerStatuses[*].ready,REV:.spec.containers[0].env[?(@.name=="E2E_REVISION")].value'
+# kubectl -n mooncake-e2e exec mooncake-client -- python3 /test/kv.py verify rollout 3
+#
+# 3. Seed a second batch, scale down, then check both batches on the survivors.
+# kubectl -n mooncake-e2e exec mooncake-client -- python3 /test/kv.py put scale 3
+# kubectl -n mooncake-e2e patch rbg mooncake-service --type=json -p='[{"op":"test","path":"/spec/roles/1/name","value":"mooncake-store"},{"op":"replace","path":"/spec/roles/1/replicas","value":2}]'
+# kubectl -n mooncake-e2e wait --for=delete pod/mooncake-service-mooncake-store-2 --timeout=15m
+# kubectl -n mooncake-e2e exec mooncake-client -- python3 /test/kv.py verify rollout 2
+# kubectl -n mooncake-e2e exec mooncake-client -- python3 /test/kv.py verify scale 2
+# Expect 60/60 for each batch and hook transitions for both operations.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mooncake-e2e
+---
+apiVersion: workloads.x-k8s.io/v1alpha2
+kind: ClusterEngineRuntimeProfile
+metadata:
+  name: mooncake-runtime-v0-1-0
+spec:
+  containers:
+    - name: mooncake-runtime
+      image: registry-cn-hangzhou.ack.aliyuncs.com/dev/mooncake-runtime:v0.1.0
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef: { fieldPath: status.podIP }
+        - name: LIFECYCLE_RI_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: "metadata.labels['rbg.workloads.x-k8s.io/role-instance-name']"
+        - name: EVENT_SIGNAL_INTERVAL
+          value: "3"
+        - name: MOONCAKE_DRAIN_TIMEOUT
+          value: "600"
+      volumeMounts:
+        - name: mooncake-runtime-events
+          mountPath: /etc/mooncake
+          readOnly: true
+      resources:
+        requests: { cpu: "50m", memory: "64Mi" }
+        limits: { cpu: "500m", memory: "128Mi" }
+  volumes:
+    - name: mooncake-runtime-events
+      configMap:
+        name: mooncake-runtime-events
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: mooncake-runtime
-  namespace: mooncake-poc
+  namespace: mooncake-e2e
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: mooncake-runtime-roleinstance-hooks
-  namespace: mooncake-poc
+  namespace: mooncake-e2e
 rules:
   - apiGroups: ["workloads.x-k8s.io"]
     resources: ["roleinstances"]
@@ -18,7 +84,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: mooncake-runtime-roleinstance-hooks
-  namespace: mooncake-poc
+  namespace: mooncake-e2e
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -26,13 +92,13 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: mooncake-runtime
-    namespace: mooncake-poc
+    namespace: mooncake-e2e
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: mooncake-runtime-events
-  namespace: mooncake-poc
+  namespace: mooncake-e2e
 data:
   events.yaml: |
     event_callbacks:
@@ -44,11 +110,76 @@ data:
         - signal: "mooncake.runtime/store=drain"
           callback: store_drain
 ---
+# A client with no local segment. Both data batches live on the Store replicas.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mooncake-client
+  namespace: mooncake-e2e
+data:
+  kv.py: |
+    import hashlib
+    import json
+    import os
+    import sys
+    import urllib.request
+
+    from mooncake.store import MooncakeDistributedStore
+
+    action, batch, expected = sys.argv[1:]
+    if action not in ("put", "verify"):
+        raise SystemExit("Expected put or verify")
+    master = "s-mooncake-service-mooncake-master"
+    with urllib.request.urlopen(f"http://{master}:9003/get_segments_detail", timeout=10) as response:
+        segments = json.load(response)["segments"]
+    healthy = [s for s in segments if str(s.get("status_name") or s.get("status")).upper() == "OK"]
+    if len(healthy) != int(expected):
+        raise SystemExit(f"Expected {expected} healthy Store segments, found {len(healthy)}")
+
+    store = MooncakeDistributedStore()
+    rc = store.setup(os.environ["POD_IP"], f"http://{master}:8080/metadata",
+                     0, 64 * 1024 * 1024, "tcp", "", f"{master}:50051")
+    if rc not in (0, None):
+        raise SystemExit(f"Client setup failed with code {rc}")
+    for i in range(60):
+        key = f"e2e/{batch}/{i:04d}"
+        value = hashlib.shake_256(key.encode()).digest(4 * 1024 * 1024)
+        if action == "put" and store.put(key, value) != 0:
+            raise SystemExit(f"Write failed for {key}")
+        data = store.get(key)
+        if data is None or bytes(data) != value:
+            raise SystemExit(f"Missing or incorrect data for {key}")
+    print(f"{action} {batch} 60/60 verified", flush=True)
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mooncake-client
+  namespace: mooncake-e2e
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: client
+      image: kvcacheai/mooncake:0.3.14
+      command: ["sleep", "infinity"]
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef: { fieldPath: status.podIP }
+      volumeMounts:
+        - name: client-script
+          mountPath: /test
+          readOnly: true
+  volumes:
+    - name: client-script
+      configMap:
+        name: mooncake-client
+---
 apiVersion: workloads.x-k8s.io/v1alpha2
 kind: RoleBasedGroup
 metadata:
   name: mooncake-service
-  namespace: mooncake-poc
+  namespace: mooncake-e2e
 spec:
   roles:
     - name: mooncake-master
@@ -98,6 +229,12 @@ spec:
       dependencies: [ mooncake-master ]
       annotations:
         rbg.workloads.x-k8s.io/role-instance-pattern: Stateful
+      rolloutStrategy:
+        type: RollingUpdate
+        rollingUpdate:
+          type: RecreatePod
+          maxUnavailable: 1
+          maxSurge: 0
       lifecycle:
         preUpdate:
           signalLabels:
@@ -108,6 +245,19 @@ spec:
         postReady:
           signalLabels:
             mooncake.runtime/segment: verify
+      # Only Store pods receive the sidecar. Keep the Master endpoint local to this RBG.
+      engineRuntimes:
+        - profileName: mooncake-runtime-v0-1-0
+          component: mooncake-store
+          targetContainers:
+            - name: mooncake-runtime
+              extraPatches:
+                - jsonPatch:
+                    op: add
+                    path: /env/-
+                    value:
+                      name: MOONCAKE_MASTER_ADMIN_URL
+                      value: "http://s-mooncake-service-mooncake-master:9003"
       standalonePattern:
         template:
           spec:
@@ -135,35 +285,3 @@ spec:
                 resources:
                   requests: { cpu: "1", memory: "4Gi" }
                   limits: { memory: "4Gi" }
-
-              - name: mooncake-runtime
-                image: ghcr.io/diw-zw/mooncake-runtime:latest
-                env:
-                  - name: POD_IP
-                    valueFrom:
-                      fieldRef: { fieldPath: status.podIP }
-                  - name: POD_NAME
-                    valueFrom:
-                      fieldRef: { fieldPath: metadata.name }
-                  - name: MOONCAKE_MASTER_ADMIN_URL
-                    value: "http://s-mooncake-service-mooncake-master:9003"
-                  - name: MOONCAKE_STORE_ADDRESS
-                    value: "$(POD_IP)"
-                  - name: LIFECYCLE_RI_NAME
-                    value: "$(POD_NAME)"
-                  - name: EVENT_SIGNAL_INTERVAL
-                    value: "60"
-                  - name: MOONCAKE_DRAIN_TIMEOUT
-                    value: "600"
-                volumeMounts:
-                  - name: events
-                    mountPath: /etc/mooncake
-                    readOnly: true
-                resources:
-                  requests: { cpu: "50m", memory: "64Mi" }
-                  limits: { cpu: "500m", memory: "128Mi" }
-            volumes:
-              - name: events
-                configMap:
-                  name: mooncake-runtime-events
-
