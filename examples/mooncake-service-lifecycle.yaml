@@ -1,5 +1,6 @@
 # Mooncake Store lifecycle test. Requires the RBG v1alpha2 CRDs and controller
 # with KEP-527 RoleInstance hooks and KEP-531 runtime profile injection.
+# Before applying, replace example/mooncake-runtime with an image your cluster can pull.
 # Use a fresh test namespace. A successful apply alone does not prove hook support.
 #
 # 1. Deploy and check the hooks before changing the workload.
@@ -39,7 +40,7 @@ metadata:
 spec:
   containers:
     - name: mooncake-runtime
-      image: registry-cn-hangzhou.ack.aliyuncs.com/dev/mooncake-runtime:v0.1.0
+      image: example/mooncake-runtime
       env:
         - name: POD_IP
           valueFrom:

@@ -54,7 +54,7 @@ mooncake-runtime --events-config /etc/mooncake/events.yaml
 Or build the sidecar image:
 
 ```bash
-docker build -t ghcr.io/diw-zw/mooncake-runtime:latest .
+docker build -t example/mooncake-runtime .
 ```
 
 ## End-to-end lifecycle test
@@ -64,7 +64,8 @@ the entire test, including a client and the commands to run. Use a fresh
 `mooncake-e2e` namespace and an RBG controller and CRDs that support both
 [RoleInstance lifecycle hooks](https://github.com/sgl-project/rbg/pull/633)
 and `ClusterEngineRuntimeProfile` injection with `extraPatches`.
-The cluster must be able to pull the runtime image specified in the profile.
+Before applying the manifest, replace `example/mooncake-runtime` in the profile
+with a runtime image your cluster can pull.
 
 Only the Store role references the profile. The profile injects the runtime and
 mounts the events ConfigMap. The role supplies the Master admin URL and declares
