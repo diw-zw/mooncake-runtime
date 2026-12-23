@@ -59,26 +59,12 @@ docker build -t example/mooncake-runtime .
 
 ## End-to-end lifecycle test
 
-[mooncake-service-lifecycle.yaml](examples/mooncake-service-lifecycle.yaml) contains
-the entire test, including a client and the commands to run. Use a fresh
-`mooncake-e2e` namespace and an RBG controller and CRDs that support both
-[RoleInstance lifecycle hooks](https://github.com/sgl-project/rbg/pull/633)
-and `ClusterEngineRuntimeProfile` injection with `extraPatches`.
-Before applying the manifest, replace `example/mooncake-runtime` in the profile
-with a runtime image your cluster can pull.
+Follow the [Store lifecycle example](examples/README.md) to deploy one Master,
+three Stores and a test client. The guide shows how to check the injected runtime
+and lifecycle hooks, roll the Stores one at a time, then scale down to two Stores
+and verify that both batches of data are intact.
 
-Only the Store role references the profile. The profile injects the runtime and
-mounts the events ConfigMap. The role supplies the Master admin URL and declares
-the signals for `preUpdate`, `preDelete` and `postReady`. Check the effective hooks
-and pre-delete finalizer on all three RoleInstances before starting the test.
-An API server can accept unknown role fields even if the controller ignores them.
-
-Follow the commands at the top of the manifest. They write 60 keys, trigger a
-rolling Pod replacement, verify the values, write another batch, then scale
-from three Stores to two and verify both batches. Watch the hook transitions
-as well as the data checks. Applying the manifest only sets up the test.
-
-### Environment variables
+## Environment variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

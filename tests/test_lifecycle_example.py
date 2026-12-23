@@ -10,24 +10,57 @@ from mooncake_runtime.mooncake.plugins import register_mooncake_callbacks
 from tests.test_mooncake_drain import FakeMasterClient, segment
 
 
+@pytest.fixture(scope="module")
+def resources():
+    examples = Path(__file__).parents[1] / "examples"
+    docs = {}
+    for path in sorted(examples.glob("*.yaml")):
+        for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")):
+            key = doc["kind"], doc["metadata"]["name"]
+            assert key not in docs, f"Duplicate resource {key} in {path.name}"
+            docs[key] = doc
+    return docs
+
+
+def test_example_namespace_rbac_and_client(resources):
+    namespace = resources["Namespace", "mooncake-e2e"]["metadata"]["name"]
+    for (kind, _), doc in resources.items():
+        if kind not in {"Namespace", "ClusterEngineRuntimeProfile"}:
+            assert doc["metadata"]["namespace"] == namespace
+
+    group = resources["RoleBasedGroup", "mooncake-service"]
+    store = next(role for role in group["spec"]["roles"] if role["name"] == "mooncake-store")
+    account = store["standalonePattern"]["template"]["spec"]["serviceAccountName"]
+    assert ("ServiceAccount", account) in resources
+    binding = resources["RoleBinding", "mooncake-runtime-roleinstance-hooks"]
+    assert {"kind": "ServiceAccount", "name": account, "namespace": namespace} in binding["subjects"]
+    role = resources[binding["roleRef"]["kind"], binding["roleRef"]["name"]]
+    assert any(
+        "workloads.x-k8s.io" in rule["apiGroups"]
+        and "roleinstances" in rule["resources"]
+        and {"get", "patch"} <= set(rule["verbs"])
+        for rule in role["rules"]
+    )
+
+    client = resources["Pod", "mooncake-client"]
+    script = client["spec"]["volumes"][0]["configMap"]["name"]
+    assert "kv.py" in resources["ConfigMap", script]["data"]
+
+
 @pytest.mark.parametrize("hook", ["preUpdate", "preDelete", "postReady"])
-async def test_store_profile_consumes_lifecycle_signal(tmp_path, hook):
-    path = Path(__file__).parents[1] / "examples" / "mooncake-service-lifecycle.yaml"
-    docs = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
-    group = next(doc for doc in docs if doc["kind"] == "RoleBasedGroup")
+async def test_store_profile_consumes_lifecycle_signal(tmp_path, hook, resources):
+    group = resources["RoleBasedGroup", "mooncake-service"]
     roles = {role["name"]: role for role in group["spec"]["roles"]}
     assert not roles["mooncake-master"].get("engineRuntimes")
     store = roles["mooncake-store"]
     assert [c["name"] for c in store["standalonePattern"]["template"]["spec"]["containers"]] == ["mooncake"]
     ref, = store["engineRuntimes"]
-    profile = next(doc for doc in docs if doc["kind"] == "ClusterEngineRuntimeProfile")
-    assert ref["profileName"] == profile["metadata"]["name"]
+    profile = resources["ClusterEngineRuntimeProfile", ref["profileName"]]
     sidecar, = profile["spec"]["containers"]
     assert sidecar["name"] == ref["targetContainers"][0]["name"] == "mooncake-runtime"
     mount, = sidecar["volumeMounts"]
     volume = next(v for v in profile["spec"]["volumes"] if v["name"] == mount["name"])
-    config = next(doc for doc in docs if doc["kind"] == "ConfigMap"
-                  and doc["metadata"]["name"] == volume["configMap"]["name"])
+    config = resources["ConfigMap", volume["configMap"]["name"]]
     events = tmp_path / "events.yaml"
     events.write_text(config["data"]["events.yaml"], encoding="utf-8")
 

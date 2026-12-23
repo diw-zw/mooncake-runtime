@@ -1,0 +1,64 @@
+# A client with no local segment. Both data batches live on the Store replicas.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mooncake-client
+  namespace: mooncake-e2e
+data:
+  kv.py: |
+    import hashlib
+    import json
+    import os
+    import sys
+    import urllib.request
+
+    from mooncake.store import MooncakeDistributedStore
+
+    action, batch, expected = sys.argv[1:]
+    if action not in ("put", "verify"):
+        raise SystemExit("Expected put or verify")
+    master = "s-mooncake-service-mooncake-master"
+    with urllib.request.urlopen(f"http://{master}:9003/get_segments_detail", timeout=10) as response:
+        segments = json.load(response)["segments"]
+    healthy = [s for s in segments if str(s.get("status_name") or s.get("status")).upper() == "OK"]
+    if len(healthy) != int(expected):
+        raise SystemExit(f"Expected {expected} healthy Store segments, found {len(healthy)}")
+
+    store = MooncakeDistributedStore()
+    rc = store.setup(os.environ["POD_IP"], f"http://{master}:8080/metadata",
+                     0, 64 * 1024 * 1024, "tcp", "", f"{master}:50051")
+    if rc not in (0, None):
+        raise SystemExit(f"Client setup failed with code {rc}")
+    for i in range(60):
+        key = f"e2e/{batch}/{i:04d}"
+        value = hashlib.shake_256(key.encode()).digest(4 * 1024 * 1024)
+        if action == "put" and store.put(key, value) != 0:
+            raise SystemExit(f"Write failed for {key}")
+        data = store.get(key)
+        if data is None or bytes(data) != value:
+            raise SystemExit(f"Missing or incorrect data for {key}")
+    print(f"{action} {batch} 60/60 verified", flush=True)
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mooncake-client
+  namespace: mooncake-e2e
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: client
+      image: kvcacheai/mooncake:0.3.14
+      command: ["sleep", "infinity"]
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef: { fieldPath: status.podIP }
+      volumeMounts:
+        - name: client-script
+          mountPath: /test
+          readOnly: true
+  volumes:
+    - name: client-script
+      configMap:
+        name: mooncake-client
